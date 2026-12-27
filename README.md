@@ -35,7 +35,7 @@ npm test
 
 - `src/algos/` : les 4 algorithmes, en fonctions pures, sans affichage.
 - `src/tabs/` : un fichier par onglet (textes, hyperparameters, graphiques).
-- `src/ui/` : outils de dessin SVG et types communs.
+- `src/ui/` : dessin SVG, fond en Canvas, horloge de l’animation, tri du tableau.
 - `src/main.ts` : points, lecteur d'animation, historique.
 - `tests/` : tests Vitest.
 
