@@ -1,8 +1,11 @@
 import './style.css';
 import { DATASETS, getDataset } from './datasets';
 import { MAX_POINTS, noScaling, parsePoints, pointName, standardizer, type Point } from './points';
-import { NEUTRAL, type AnyModel, type PointStyle, type RunData, type View } from './ui/model';
+import { advance, movement } from './ui/clock';
+import { reconcile, setAttr, setText } from './ui/dom';
+import { NEUTRAL, type AnyModel, type Draw, type PointStyle, type RunData, type View } from './ui/model';
 import { boxOf, fmt, makeFrame, n1, percent, plane, plural, shapePath, type Frame } from './ui/plot';
+import { sortRows } from './ui/table';
 import { forest } from './tabs/forest';
 import { hierarchical } from './tabs/hierarchical';
 import { kmeans } from './tabs/kmeans';
@@ -29,6 +32,7 @@ interface Session {
   history: { data: string; params: string; key: string }[];
   /** PCA only: angle of the user's own line, in degrees. */
   tryAngle: number | null;
+  sort: { column: number; descending: boolean };
 }
 
 interface Snapshot {
@@ -46,6 +50,7 @@ const sessions: Session[] = MODELS.map((model) => ({
   step: 0,
   history: [],
   tryAngle: null,
+  sort: { column: 0, descending: false },
 }));
 let current = sessions[0];
 let points: Point[] = DATASETS[0].points;
@@ -56,11 +61,13 @@ let undoStack: Snapshot[] = [];
 let selected = -1;
 let box = boxOf(points);
 let playing = false;
-let timer = 0;
 let speed = 1;
 const calm = window.matchMedia('(prefers-reduced-motion: reduce)');
 
 // ---------- Page skeleton ----------
+
+/** Layers of the main chart, from back to front. */
+const LAYERS = ['grid', 'below', 'ticks', 'points', 'above'] as const;
 
 const $ = <T extends Element = HTMLElement>(selector: string): T => document.querySelector<T>(selector)!;
 
@@ -81,7 +88,8 @@ $('#app').innerHTML = `
           <p id="caption"></p>
         </div>
         <div class="plane" id="chart-wrap">
-          <svg id="chart" tabindex="0" role="application" aria-describedby="keys"></svg>
+          <canvas id="heat" hidden></canvas>
+          <svg id="chart" tabindex="0" role="application" aria-describedby="keys">${LAYERS.map((l) => `<g id="layer-${l}"></g>`).join('')}<circle id="hot" r="12" visibility="hidden"/></svg>
           <p id="empty" hidden>Click here to add a point, or choose a dataset.</p>
           <button id="delete" type="button" hidden></button>
           <p id="keys">N / P: select a point · arrows: move it · Delete: remove it</p>
@@ -138,9 +146,9 @@ $('#app').innerHTML = `
     </div>
     <div class="output">
       <div id="side"></div>
-      <section aria-labelledby="table-title">
+      <section class="outputs" aria-labelledby="table-title">
         <div class="head"><h2 id="table-title">Output table</h2><button id="copy" type="button">Copy table</button></div>
-        <div class="scroll fade" id="table" tabindex="0" role="region" aria-labelledby="table-title"></div>
+        <div class="scroll fade" id="table" role="region" aria-labelledby="table-title"></div>
       </section>
       <section class="history" aria-labelledby="history-title">
         <h2 id="history-title">Simulation history</h2>
@@ -151,6 +159,7 @@ $('#app').innerHTML = `
   <div id="tooltip" hidden></div>`;
 
 const chart = $<SVGSVGElement>('#chart');
+const heatCanvas = $<HTMLCanvasElement>('#heat');
 const panel = $('#panel');
 
 // ---------- Derived state ----------
@@ -176,13 +185,24 @@ function frame(): Frame {
 }
 
 let view: View | null = null;
+/** Moves the elements of the current view. */
+let draw: Draw | null = null;
+/** Position between the previous step (0) and the current one (1). */
+let shift = 1;
+
+/** Second charts share the width when there is room for two. */
+function sideWidth(count: number): number {
+  const width = $('#side').clientWidth;
+  const columns = count > 1 && window.innerWidth >= 900 ? 2 : 1;
+  return Math.floor((width - (columns - 1) * 32) / columns);
+}
 
 function computeView(f: Frame): void {
   const { sim, model, step, tryAngle } = current;
   view = sim
     ? model.view(sim.result, sim.data, sim.params, step, {
         frame: f,
-        sideWidth: $('#side').clientWidth,
+        sideWidth,
         tryAngle: tryAngle === null ? null : (tryAngle * Math.PI) / 180,
       })
     : null;
@@ -190,45 +210,50 @@ function computeView(f: Frame): void {
 
 // ---------- Rendering ----------
 
-function renderChart(animate = false): void {
+const layer = (name: (typeof LAYERS)[number]) => $(`#layer-${name}`);
+
+function renderChart(): void {
   const f = frame();
   const usable = view && !pointsChanged() ? view : null;
   const style = (i: number): PointStyle => usable?.points[i] ?? { color: NEUTRAL, shape: 0, tip: pointName(i) };
   const names = points.length <= 26;
-  const marks = points
-    .map((p, i) => {
-      const { x, y } = f.px(p);
-      const s = style(i);
-      return `<g class="point${i === selected ? ' selected' : ''}" data-i="${i}" data-tip="${s.tip} · (${fmt(p.x)}, ${fmt(p.y)})">
-        <circle class="hit" cx="${n1(x)}" cy="${n1(y)}" r="13"/>
-        ${s.ring ? `<circle class="ring" cx="${n1(x)}" cy="${n1(y)}" r="11"/>` : ''}
-        ${i === selected ? `<circle class="halo" cx="${n1(x)}" cy="${n1(y)}" r="14"/>` : ''}
-        <path class="mark" d="${shapePath(s.shape, x, y)}" style="fill:${s.color}"/>
-        ${names ? `<text class="name" x="${n1(x + 8)}" y="${n1(y - 8)}">${pointName(i)}</text>` : ''}</g>`;
-    })
-    .join('');
-  chart.setAttribute('width', String(f.w));
-  chart.setAttribute('height', String(f.h));
-  chart.setAttribute('viewBox', `0 0 ${f.w} ${f.h}`);
-  chart.setAttribute('aria-label', `${current.model.title} chart, ${plural(points.length, 'point')}. Click to add a point.`);
+  const marks = points.map((p, i) => {
+    const { x, y } = f.px(p);
+    const s = style(i);
+    return `<g class="point" data-i="${i}" data-tip="${s.tip} · (${fmt(p.x)}, ${fmt(p.y)})">
+      <circle class="hit" cx="${n1(x)}" cy="${n1(y)}" r="13"/>
+      ${s.ring ? `<circle class="ring" cx="${n1(x)}" cy="${n1(y)}" r="11"/>` : ''}
+      ${i === selected ? `<circle class="halo" cx="${n1(x)}" cy="${n1(y)}" r="14"/>` : ''}
+      <path class="mark" d="${shapePath(s.shape, x, y)}" style="fill:${s.color}"/>
+      ${names ? `<text class="name" x="${n1(x + 8)}" y="${n1(y - 8)}">${pointName(i)}</text>` : ''}</g>`;
+  });
+  setAttr(chart, 'width', String(f.w));
+  setAttr(chart, 'height', String(f.h));
+  setAttr(chart, 'viewBox', `0 0 ${f.w} ${f.h}`);
+  setAttr(chart, 'aria-label', `${current.model.title} chart, ${plural(points.length, 'point')}. Click to add a point.`);
   const { grid, labels } = plane(f, currentAxes());
-  chart.innerHTML = `${grid}${usable?.below ?? ''}${labels}${marks}<g class="above">${usable?.above ?? ''}</g>`;
-  if (animate && !calm.matches) {
-    const duration = Math.min(600, (stepDuration() * 0.7) | 0);
-    chart.querySelectorAll<SVGGElement>('[data-from]').forEach((g) => {
-      const [dx, dy] = g.dataset.from!.split(',');
-      if (Number(dx) === 0 && Number(dy) === 0) return;
-      g.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: 'none' }], { duration, easing: 'ease-in-out' });
-    });
-  }
-  $('#legend').innerHTML = usable
-    ? usable.legend
-        .map((l) => `<span><svg width="16" height="16" aria-hidden="true"><path d="${shapePath(l.shape, 8, 8, 5)}" style="fill:${l.color}"/></svg>${l.label}</span>`)
-        .join('') + (usable.legendHtml ?? '')
-    : '';
+  reconcile(layer('grid'), [`<g>${grid}</g>`]);
+  reconcile(layer('below'), usable?.below ?? []);
+  reconcile(layer('ticks'), [labels]);
+  reconcile(layer('points'), marks);
+  reconcile(layer('above'), usable?.above ?? []);
+  heatCanvas.hidden = !usable?.heat;
+  reconcile($('#legend'), usable
+    ? [
+        ...usable.legend.map((l) => `<span><svg width="16" height="16" aria-hidden="true"><path d="${shapePath(l.shape, 8, 8, 5)}" style="fill:${l.color}"/></svg>${l.label}</span>`),
+        ...(usable.legendHtml ?? []),
+      ]
+    : []);
   $('#empty').hidden = points.length > 0;
   $('#delete').hidden = selected < 0;
-  $('#delete').textContent = selected >= 0 ? `Delete ${pointName(selected)} (${fmt(points[selected].x)}, ${fmt(points[selected].y)})` : '';
+  setText($('#delete'), selected >= 0 ? `Delete ${pointName(selected)} (${fmt(points[selected].x)}, ${fmt(points[selected].y)})` : '');
+}
+
+/** Connects the moving parts of the view to the elements now on the page. */
+function mountView(): void {
+  draw = view?.mount?.({ chart, side: $('#side'), heat: heatCanvas }) ?? null;
+  draw?.(shift);
+  highlight(hot);
 }
 
 /** Everything that depends on whether the shown result still matches the inputs. */
@@ -241,12 +266,12 @@ function renderStatus(): void {
   const staleText = `Outdated: the ${moved ? 'points' : 'settings'} have changed. Run again.`;
   if (stale && $('#stale').textContent !== staleText) $('#stale').textContent = staleText;
   const problem = model.check(points, params);
-  $('#problem').textContent = problem ?? '';
+  setText($('#problem'), problem ?? '');
   $<HTMLButtonElement>('#run').disabled = !!problem;
   const last = !!sim && step >= sim.steps - 1;
   const blocked = !sim || moved;
   $<HTMLButtonElement>('#play').disabled = blocked || last;
-  $('#play').textContent = playing ? 'Pause' : 'Play';
+  setText($('#play'), playing ? 'Pause' : 'Play');
   $<HTMLButtonElement>('#next').disabled = blocked || last;
   $<HTMLButtonElement>('#end').disabled = blocked || last;
   $<HTMLButtonElement>('#restart').disabled = blocked;
@@ -254,14 +279,14 @@ function renderStatus(): void {
   scrub.disabled = blocked;
   scrub.max = String(sim ? sim.steps - 1 : 1);
   scrub.value = String(sim ? step : 0);
-  $('#step-label').textContent = sim ? `Step ${step} of ${sim.steps - 1}` : 'Step –';
+  setText($('#step-label'), sim ? `Step ${step} of ${sim.steps - 1}` : 'Step –');
   const angle = document.querySelector<HTMLInputElement>('#angle');
   if (angle) angle.disabled = moved;
-  $('#count').textContent = `${points.length} of ${MAX_POINTS} points`;
+  setText($('#count'), `${points.length} of ${MAX_POINTS} points`);
   $<HTMLButtonElement>('#undo').disabled = undoStack.length === 0;
   $<HTMLButtonElement>('#clear').disabled = points.length === 0;
   document.querySelectorAll<HTMLElement>('[data-dataset]').forEach((b) =>
-    b.setAttribute('aria-pressed', String(!edited && getDataset(b.dataset.dataset!).name === dataName)),
+    setAttr(b, 'aria-pressed', String(!edited && getDataset(b.dataset.dataset!).name === dataName)),
   );
 }
 
@@ -280,17 +305,157 @@ const htmlTable = (head: string[], rows: string[][]) =>
 
 function renderResult(): void {
   const { sim, model } = current;
-  $('#key-label').textContent = view?.key.label ?? 'Result';
-  $('#key-value').textContent = view?.key.value ?? '–';
-  $('#caption').setAttribute('aria-live', playing ? 'off' : 'polite');
-  $('#caption').textContent = view?.caption ?? 'Press “Run simulation” to see the model work step by step.';
-  const cards = view?.side ?? [{ title: model.sideTitle, html: '<p class="placeholder">Drawn during the simulation.</p>' }];
-  $('#side').innerHTML = cards.map((c) => `<section><h2>${c.title}</h2><div class="fade">${c.html}</div></section>`).join('');
-  const { head, rows } = tableData();
-  $('#table').innerHTML = rows.length ? htmlTable(head, rows) : '<p class="placeholder">No points yet.</p>';
-  $<HTMLButtonElement>('#copy').disabled = rows.length === 0;
+  setText($('#key-label'), view?.key.label ?? 'Result');
+  setText($('#key-value'), view?.key.value ?? '–');
+  setAttr($('#caption'), 'aria-live', playing ? 'off' : 'polite');
+  setText($('#caption'), view?.caption ?? 'Press “Run simulation” to see the model work step by step.');
+  const cards = view?.side ?? [{ title: model.sideTitle, parts: ['<p class="placeholder">Drawn during the simulation.</p>'] }];
+  const side = $('#side');
+  reconcile(side, cards.map((c) => `<section><h2>${c.title}</h2><div class="fade"></div></section>`));
+  setAttr(side, 'class', cards.length > 1 ? 'pair' : '');
+  cards.forEach((c, i) => reconcile(side.children[i].lastElementChild!, c.parts));
   renderExplore(!!sim && current.step === sim.steps - 1);
 }
+
+// ---------- Output table ----------
+
+const tableRoot = $('#table');
+let table: { key: string; rows: HTMLTableRowElement[]; shown: string[][]; order: number[] } | null = null;
+let tableTime = 0;
+/** Point under the pointer or the keyboard focus, in the chart or in the table. */
+let hot = -1;
+
+const swatch = (s: PointStyle) =>
+  `<svg class="swatch" width="22" height="22" aria-hidden="true">${s.ring ? '<circle class="ring" cx="11" cy="11" r="9.5"/>' : ''}<path d="${shapePath(s.shape, 11, 11)}" style="fill:${s.color}"/></svg>`;
+
+/** Updates the cells that changed. The rows are only created again when the points or the columns change. */
+function renderTable(): void {
+  tableTime = performance.now();
+  const { head, rows } = tableData();
+  $<HTMLButtonElement>('#copy').disabled = rows.length === 0;
+  if (rows.length === 0) {
+    table = null;
+    tableRoot.innerHTML = '<p class="placeholder">No points yet.</p>';
+    return;
+  }
+  const { sort } = current;
+  if (sort.column >= head.length) Object.assign(sort, { column: 0, descending: false });
+  const key = [...head, rows.length].join('|');
+  if (table?.key !== key) {
+    tableRoot.innerHTML = `<table><thead><tr>${head.map((h, i) => `<th scope="col"><button type="button" data-sort="${i}">${h}</button></th>`).join('')}</tr></thead>
+      <tbody>${rows.map((r, i) => `<tr data-row="${i}" tabindex="-1">${r.map((_, c) => (c ? '<td></td>' : '<th scope="row"><span></span><b></b></th>')).join('')}</tr>`).join('')}</tbody></table>`;
+    table = { key, rows: [...tableRoot.querySelectorAll<HTMLTableRowElement>('tbody tr')], shown: rows.map(() => []), order: rows.map((_, i) => i) };
+  }
+  const { rows: elements, shown } = table;
+  rows.forEach((row, i) => {
+    const mark = swatch(view?.points[i] ?? { color: NEUTRAL, shape: 0, tip: '' });
+    const first = elements[i].cells[0];
+    if (shown[i][row.length] !== mark) first.firstElementChild!.innerHTML = mark;
+    row.forEach((text, c) => {
+      if (shown[i][c] !== text) (c ? elements[i].cells[c] : first.lastElementChild!).textContent = text;
+    });
+    shown[i] = [...row, mark];
+  });
+  tableRoot.querySelectorAll('thead th').forEach((th, c) => {
+    if (c === sort.column) setAttr(th, 'aria-sort', sort.descending ? 'descending' : 'ascending');
+    else th.removeAttribute('aria-sort');
+  });
+  const order = sortRows(rows, sort.column, sort.descending);
+  if (order.some((o, k) => o !== table!.order[k])) {
+    const focused = document.activeElement;
+    tableRoot.querySelector('tbody')!.append(...order.map((i) => elements[i]));
+    if (focused instanceof HTMLTableRowElement && focused.isConnected) focused.focus({ preventScroll: true });
+    table.order = order;
+  }
+  if (!elements.some((r) => r.tabIndex === 0)) elements[order[0]].tabIndex = 0;
+  highlight(hot);
+}
+
+/** Rows and points only match while the table shows the points of the chart. */
+const linked = () => !!table && !pointsChanged();
+
+/** Marks one point in the chart and in the table. */
+function highlight(index: number): void {
+  hot = index < points.length ? index : -1;
+  const ring = $('#hot');
+  setAttr(ring, 'visibility', hot >= 0 ? 'visible' : 'hidden');
+  if (hot >= 0) {
+    const { x, y } = frame().px(points[hot]);
+    setAttr(ring, 'cx', n1(x));
+    setAttr(ring, 'cy', n1(y));
+  }
+  const on = linked();
+  table?.rows.forEach((row, i) => {
+    const name = `${on && i === hot ? 'hot' : ''}${on && i === selected ? ' chosen' : ''}`;
+    if (row.className !== name) row.className = name;
+    if (on && i === selected) setAttr(row, 'aria-current', 'true');
+    else if (row.hasAttribute('aria-current')) row.removeAttribute('aria-current');
+  });
+}
+
+/** Scrolls the table inside its own frame, never the page. */
+function revealRow(index: number): void {
+  const row = linked() ? table!.rows[index] : undefined;
+  if (!row) return;
+  const head = tableRoot.querySelector('thead')!.offsetHeight;
+  const top = row.offsetTop - head;
+  if (top < tableRoot.scrollTop) tableRoot.scrollTop = top;
+  else if (row.offsetTop + row.offsetHeight > tableRoot.scrollTop + tableRoot.clientHeight) {
+    tableRoot.scrollTop = row.offsetTop + row.offsetHeight - tableRoot.clientHeight;
+  }
+}
+
+/** Selects a point, or none with -1, and shows it in the chart and in the table. */
+function select(index: number): void {
+  selected = index;
+  renderChart();
+  mountView();
+  if (index >= 0) revealRow(index);
+}
+
+const rowOf = (e: Event) => (e.target as Element).closest<HTMLTableRowElement>('[data-row]');
+
+tableRoot.addEventListener('click', (e) => {
+  const column = (e.target as Element).closest<HTMLElement>('[data-sort]')?.dataset.sort;
+  if (column !== undefined) {
+    const { sort } = current;
+    const same = sort.column === Number(column);
+    Object.assign(sort, { column: Number(column), descending: same && !sort.descending });
+    renderTable();
+    tableRoot.scrollTop = 0;
+    return;
+  }
+  const row = rowOf(e);
+  if (row && linked()) select(selected === Number(row.dataset.row) ? -1 : Number(row.dataset.row));
+});
+tableRoot.addEventListener('pointerover', (e) => {
+  const row = rowOf(e);
+  if (e.pointerType !== 'touch') highlight(row && linked() ? Number(row.dataset.row) : -1);
+});
+tableRoot.addEventListener('pointerleave', () => highlight(-1));
+tableRoot.addEventListener('focusin', (e) => {
+  const row = rowOf(e);
+  if (!row || !table) return;
+  table.rows.forEach((r) => (r.tabIndex = r === row ? 0 : -1));
+  if (linked() && row.matches(':focus-visible')) highlight(Number(row.dataset.row));
+});
+tableRoot.addEventListener('focusout', () => highlight(-1));
+tableRoot.addEventListener('keydown', (e) => {
+  const row = rowOf(e);
+  if (!row || !table) return;
+  const index = Number(row.dataset.row);
+  const place = table.order.indexOf(index);
+  const last = table.order.length - 1;
+  const targets: Record<string, number> = { ArrowDown: Math.min(last, place + 1), ArrowUp: Math.max(0, place - 1), Home: 0, End: last };
+  if (targets[e.key] !== undefined) {
+    const next = table.order[targets[e.key]];
+    table.rows[next].focus({ preventScroll: true });
+    revealRow(next);
+  } else if (e.key === 'Enter' || e.key === ' ') {
+    if (linked()) select(selected === index ? -1 : index);
+  } else return;
+  e.preventDefault();
+});
 
 /** PCA only: a slider to try another line once the simulation is finished. */
 function renderExplore(finished: boolean): void {
@@ -322,11 +487,19 @@ function renderHistory(): void {
     : '<p class="placeholder">Finished simulations are listed here, so you can compare settings.</p>';
 }
 
-function render(animate = false): void {
+function render(): void {
   computeView(frame());
-  renderChart(animate);
+  show();
+}
+
+/** Puts the current view on the page. */
+function show(): void {
+  renderChart();
   renderStatus();
   renderResult();
+  mountView();
+  // During a movement, the table waits for the end of the step.
+  if (shift === 1) renderTable();
 }
 
 function limits(field: AnyModel['fields'][number], fallback: unknown): string {
@@ -382,27 +555,52 @@ function renderTab(): void {
 
 // ---------- Player ----------
 
-function stepDuration(): number {
+/** Time spent in the current step, in milliseconds at normal speed. */
+let stepTime = 0;
+let lastFrame = 0;
+let loop = 0;
+/** When the current step was shown, to know whether the table is up to date. */
+let stepStart = 0;
+
+/** Starts the frame loop. It stops by itself when nothing moves any more. */
+function wake(): void {
+  if (loop) return;
+  lastFrame = performance.now();
+  loop = requestAnimationFrame(tick);
+}
+
+function tick(now: number): void {
+  loop = 0;
   const { sim, model } = current;
-  return sim ? model.stepMs(sim.result) / speed : 0;
+  if (!sim) return;
+  const stepMs = model.stepMs(sim.result);
+  // After a long gap (hidden tab, sleep), carry on instead of jumping to the end.
+  const { steps, time } = advance(stepTime, Math.min(1000, now - lastFrame), speed, stepMs, playing);
+  lastFrame = now;
+  stepTime = time;
+  if (steps > 0) goTo(current.step + steps, true);
+  if (shift < 1) {
+    shift = movement(stepTime, stepMs, speed, !!view?.continuous);
+    draw?.(shift);
+  }
+  // The end of a step. Very short steps share one update of the table.
+  const settled = shift === 1 || (steps > 0 && !!view?.continuous);
+  if (settled && tableTime < stepStart && (!playing || now - tableTime > 200)) renderTable();
+  // Use the rest of the frame to get later steps ready.
+  if (model.prepare && !pointsChanged()) {
+    const f = frame();
+    while (performance.now() - now < 6 && model.prepare(sim.result, sim.data, f));
+  }
+  if (playing || shift < 1) loop = requestAnimationFrame(tick);
 }
 
 function pause(): void {
   playing = false;
-  clearTimeout(timer);
-}
-
-function schedule(): void {
-  clearTimeout(timer);
-  timer = window.setTimeout(() => {
-    goTo(current.step + 1, true);
-    if (playing) schedule();
-  }, stepDuration());
 }
 
 function play(): void {
   playing = true;
-  schedule();
+  wake();
 }
 
 function describeParams(sim: Simulation): string {
@@ -417,6 +615,8 @@ function describeParams(sim: Simulation): string {
 function goTo(step: number, animate = false): void {
   const { sim, model } = current;
   if (!sim) return;
+  // Leave the elements of the previous step in their final position.
+  if (shift < 1) draw?.(1);
   current.step = Math.max(0, Math.min(sim.steps - 1, step));
   if (current.step === sim.steps - 1) {
     pause();
@@ -426,7 +626,17 @@ function goTo(step: number, animate = false): void {
       renderHistory();
     }
   }
-  render(animate);
+  computeView(frame());
+  shift = animate && !calm.matches && view?.mount ? 0 : 1;
+  stepStart = performance.now();
+  show();
+  if (shift < 1) wake();
+}
+
+/** Shows a step from its beginning, after a click rather than during playback. */
+function jumpTo(step: number, animate = false): void {
+  stepTime = 0;
+  goTo(step, animate);
 }
 
 function run(): void {
@@ -448,7 +658,7 @@ function run(): void {
   selected = -1;
   if (calm.matches) pause();
   else play();
-  goTo(0);
+  jumpTo(0);
   // On a phone the button is under the chart: bring the explanation back into view.
   if ($('.readout').getBoundingClientRect().top < 0) {
     $('.readout').scrollIntoView({ block: 'start', behavior: calm.matches ? 'auto' : 'smooth' });
@@ -482,6 +692,7 @@ function afterEdit(): void {
   if (current.sim) {
     renderChart();
     renderStatus();
+    mountView();
   } else render();
 }
 
@@ -578,12 +789,10 @@ chart.addEventListener('pointerup', (e) => {
   const { left, right, top, bottom } = d.frame;
   const at = local(e);
   if (d.index >= 0) {
-    selected = selected === d.index ? -1 : d.index;
-    renderChart();
+    select(selected === d.index ? -1 : d.index);
   } else if (at.x >= left && at.x <= right && at.y >= top && at.y <= bottom) {
     if (selected >= 0) {
-      selected = -1;
-      renderChart();
+      select(-1);
     } else addPoint(snap(d.frame.data(at.x, at.y), d.frame), points.length > 0);
   }
 });
@@ -602,12 +811,10 @@ chart.addEventListener('keydown', (e) => {
   const moves: Record<string, [number, number]> = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] };
   const key = e.key.toLowerCase();
   if (key === 'n' || key === 'p') {
-    selected = selected < 0 ? (key === 'n' ? 0 : points.length - 1) : (selected + (key === 'n' ? 1 : -1) + points.length) % points.length;
-    renderChart();
+    select(selected < 0 ? (key === 'n' ? 0 : points.length - 1) : (selected + (key === 'n' ? 1 : -1) + points.length) % points.length);
     status(`Point ${pointName(selected)} selected: ${fmt(points[selected].x)}, ${fmt(points[selected].y)}.`);
   } else if (key === 'escape') {
-    selected = -1;
-    renderChart();
+    select(-1);
   } else if (key === 'delete' || key === 'backspace') {
     deleteSelected();
   } else if (moves[e.key] && selected >= 0) {
@@ -724,28 +931,29 @@ $('#play').addEventListener('click', () => {
 });
 $('#next').addEventListener('click', () => {
   pause();
-  goTo(current.step + 1, true);
+  jumpTo(current.step + 1, true);
 });
 $('#restart').addEventListener('click', () => {
   if (calm.matches) pause();
   else play();
-  goTo(0);
+  jumpTo(0);
 });
 $('#end').addEventListener('click', () => {
   pause();
-  goTo(Infinity);
+  jumpTo(Infinity);
 });
 $<HTMLInputElement>('#scrub').addEventListener('input', (e) => {
   pause();
-  goTo(Number((e.target as HTMLInputElement).value));
+  jumpTo(Number((e.target as HTMLInputElement).value));
 });
 $<HTMLSelectElement>('#speed').addEventListener('change', (e) => {
   speed = Number((e.target as HTMLSelectElement).value);
-  if (playing) schedule();
 });
 
 function openTab(id: string): void {
   pause();
+  shift = 1;
+  hot = -1;
   current = sessions.find((s) => s.model.id === id)!;
   renderTab();
 }
@@ -766,7 +974,7 @@ $('#tabs').addEventListener('keydown', (e) => {
 
 $('#copy').addEventListener('click', async () => {
   const { head, rows } = tableData();
-  const text = [head, ...rows].map((r) => r.join('\t')).join('\n');
+  const text = [head, ...(table?.order ?? []).map((i) => rows[i])].map((r) => r.join('\t')).join('\n');
   let copied = true;
   try {
     await navigator.clipboard.writeText(text);
@@ -789,6 +997,14 @@ const tooltip = $('#tooltip');
 document.addEventListener('pointermove', (e) => {
   const target = (e.target as Element).closest?.<SVGElement>('[data-tip]');
   tooltip.hidden = !target || e.pointerType === 'touch';
+  // A dot or a bar of a point also marks its row in the table.
+  if (e.pointerType !== 'touch' && !drag && !tableRoot.contains(e.target as Node)) {
+    const over = target?.dataset.i !== undefined && !pointsChanged() ? Number(target.dataset.i) : -1;
+    if (over !== hot) {
+      highlight(over);
+      if (over >= 0) revealRow(over);
+    }
+  }
   if (tooltip.hidden || !target) return;
   tooltip.textContent = target.dataset.tip!;
   const x = Math.min(e.clientX + 14, window.innerWidth - tooltip.offsetWidth - 8);
@@ -810,8 +1026,12 @@ function applyTheme(): void {
 $('#theme').addEventListener('click', () => {
   storage.set(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
   applyTheme();
+  mountView();
 });
-systemDark.addEventListener('change', applyTheme);
+systemDark.addEventListener('change', () => {
+  applyTheme();
+  mountView();
+});
 
 applyTheme();
 renderTab();
