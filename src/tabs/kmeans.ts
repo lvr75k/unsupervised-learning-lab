@@ -1,7 +1,7 @@
 import { runKMeans, type KMeansParams, type KMeansResult } from '../algos/kmeans';
 import { pointName } from '../points';
 import { NEUTRAL, type Model } from '../ui/model';
-import { clusterColor, fmt, lineChart, n1, percent, plural, tickLabel, ticks } from '../ui/plot';
+import { clusterColor, fmt, lineChart, mix, n1, percent, plural, tickLabel, ticks } from '../ui/plot';
 
 /** Final inertias are often close to each other: keep enough digits to tell them apart. */
 const precise = new Intl.NumberFormat('en-US', { notation: 'compact', maximumSignificantDigits: 5 });
@@ -102,30 +102,30 @@ export const kmeans: Model<KMeansParams, KMeansResult> = {
         : ` Showing start ${bestStart + 1}, the best of ${params.starts}.`;
     }
 
+    const at = data.points.map(frame.px);
     const links = data.points
-      .map((p, i) => {
+      .map((_, i) => {
         if (s.labels[i] < 0) return '';
-        const a = frame.px(p);
+        const a = at[i];
         const c = centroids[s.labels[i]];
         return `<line class="link" x1="${n1(a.x)}" y1="${n1(a.y)}" x2="${n1(c.x)}" y2="${n1(c.y)}" style="stroke:${clusterColor(s.labels[i])}"/>`;
       })
-      .join('');
+      .filter(Boolean);
     const crosses = centroids
       .map((c, j) => {
         const d = `M${n1(c.x - 8)} ${n1(c.y - 8)}l16 16m0 -16l-16 16`;
-        return `<g data-from="${n1(before[j].x - c.x)},${n1(before[j].y - c.y)}" data-tip="Centroid ${j + 1}">
+        return `<g class="centroid" data-tip="Centroid ${j + 1}">
           <path class="cross-halo" d="${d}"/><path class="cross" d="${d}" style="stroke:${clusterColor(j)}"/>
           <text class="tag" x="${n1(c.x + 9)}" y="${n1(c.y + 21)}">${j + 1}</text></g>`;
-      })
-      .join('');
+      });
 
     const inertiaSteps = steps.filter((t) => t.kind === 'assignment' || t.kind === 'update');
     const seen = inertiaSteps.slice(0, step);
     const side = [
       {
         title: 'Inertia after each step',
-        html: lineChart(
-          { w: sideWidth, xMin: 1, xMax: Math.max(2, inertiaSteps.length), yMin: 0, yMax: (inertiaSteps[0]?.inertia || 1) * 1.08, integerX: true, xTitle: 'step (odd: assignment, even: update)', yTitle: 'inertia', label: 'Inertia after each step' },
+        parts: [lineChart(
+          { w: sideWidth(last && params.starts > 1 ? 2 : 1), xMin: 1, xMax: Math.max(2, inertiaSteps.length), yMin: 0, yMax: (inertiaSteps[0]?.inertia || 1) * 1.08, integerX: true, xTitle: 'step (odd: assignment, even: update)', yTitle: 'inertia', label: 'Inertia after each step' },
           [{
             label: 'Inertia', color: 'var(--e2)', markers: true,
             points: seen.map((t, i) => ({
@@ -134,11 +134,11 @@ export const kmeans: Model<KMeansParams, KMeansResult> = {
               tip: `${t.kind === 'update' ? 'Update' : 'Assignment'} step ${Math.floor(i / 2) + 1}: inertia ${fmt(t.inertia!)}`,
             })),
           }],
-        ),
+        )],
       },
     ];
     if (last && params.starts > 1) {
-      side.push({ title: `Final inertia of the ${params.starts} starts`, html: histogram(inertias, inertias[bestStart], sideWidth) });
+      side.push({ title: `Final inertia of the ${params.starts} starts`, parts: [histogram(inertias, inertias[bestStart], sideWidth(2))] });
     }
 
     return {
@@ -155,12 +155,33 @@ export const kmeans: Model<KMeansParams, KMeansResult> = {
         color: clusterColor(j), shape: j, label: `Cluster ${j + 1} (${s.labels.filter((l) => l === j).length})`,
       })),
       side,
-      columns: ['Cluster', 'Squared distance'],
+      columns: ['Cluster', 'Squared distance to centroid'],
       rows: s.labels.map((l, i) => {
         if (l < 0) return ['–', '–'];
         const c = s.centroids[l];
         return [String(l + 1), fmt((data.model[i].x - c.x) ** 2 + (data.model[i].y - c.y) ** 2)];
       }),
+      mount:
+        s.kind !== 'assignment' && s.kind !== 'update'
+          ? undefined
+          : ({ chart }) => {
+              const lines = [...chart.querySelectorAll('.link')];
+              const marks = [...chart.querySelectorAll('.centroid')];
+              const old = steps[step - 1].labels;
+              // Points that change cluster draw their new link; moving centroids pull theirs along.
+              const moving = lines.map((el, i) => ({ el, i })).filter(({ i }) => s.kind === 'update' || old[i] !== s.labels[i]);
+              return (t) => {
+                if (s.kind === 'update') {
+                  marks.forEach((el, j) => el.setAttribute('transform', `translate(${mix(before[j].x - centroids[j].x, 0, t)} ${mix(before[j].y - centroids[j].y, 0, t)})`));
+                }
+                for (const { el, i } of moving) {
+                  const from = s.kind === 'update' ? before[s.labels[i]] : at[i];
+                  const to = centroids[s.labels[i]];
+                  el.setAttribute('x2', n1(mix(from.x, to.x, t)));
+                  el.setAttribute('y2', n1(mix(from.y, to.y, t)));
+                }
+              };
+            },
     };
   },
 };

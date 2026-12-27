@@ -1,8 +1,9 @@
 import {
-  anomalyScore, flagAnomalies, listCuts, meanPathLengths, runIsolationForest, scoreAt, scoresAfter,
+  anomalyScore, flagAnomalies, listCuts, meanPathLengths, runIsolationForest, scoresAfter,
   type Forest, type TreeNode,
 } from '../algos/isolationForest';
 import { allIdentical, pointName, type Point } from '../points';
+import { addTree, HEAT_HIGH, HEAT_LOW, heatKey, heatMap, heatPainter, type HeatMap } from '../ui/heat';
 import { NEUTRAL, type Model, type RunData } from '../ui/model';
 import { fmt, lineChart, n1, percent, plural, type Frame } from '../ui/plot';
 
@@ -19,10 +20,10 @@ interface Result {
   cutStages: number[];
   /** Steps of the second part: how many trees are averaged. */
   treeStages: number[];
+  /** Average cuts and score of every point at each of these steps. */
+  averages: { means: number[]; scores: number[] }[];
+  heat: HeatMap | null;
 }
-
-const HEAT_LOW = 0.35;
-const HEAT_HIGH = 0.8;
 
 /** The first cuts one at a time, then larger batches, so big trees stay watchable. */
 function cutStages(total: number): number[] {
@@ -59,31 +60,13 @@ function cutLine(node: TreeNode, data: RunData, frame: Frame, fresh: boolean): s
       : [{ x: Math.max(x0, lo.x), y: value }, { x: Math.min(x1, hi.x), y: value }];
   const p = frame.px(data.scaler.toOriginal(a));
   const q = frame.px(data.scaler.toOriginal(b));
-  return `<path class="split${fresh ? ' new' : ''}" d="M${n1(p.x)} ${n1(p.y)}L${n1(q.x)} ${n1(q.y)}"/>`;
+  return `<path class="split${fresh ? ' new' : ''}" pathLength="1" d="M${n1(p.x)} ${n1(p.y)}L${n1(q.x)} ${n1(q.y)}"/>`;
 }
 
-let cache: { key: string; forest: Forest; svg: string } | null = null;
-
-/** Background coloured by the score each position would get. */
-function heat(forest: Forest, trees: number, data: RunData, f: Frame): string {
-  const key = [trees, f.w, f.h, f.x0, f.x1, f.y0, f.y1].join();
-  if (cache && cache.forest === forest && cache.key === key) return cache.svg;
-  const cell = 11;
-  const cols = Math.ceil((f.right - f.left) / cell);
-  const rows = Math.ceil((f.bottom - f.top) / cell);
-  let svg = '';
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < cols; c++) {
-      const x = f.left + c * cell;
-      const y = f.top + r * cell;
-      const score = scoreAt(forest, trees, data.scaler.toModel(f.data(x + cell / 2, y + cell / 2)));
-      const level = Math.max(0, Math.min(1, (score - HEAT_LOW) / (HEAT_HIGH - HEAT_LOW)));
-      if (level > 0.02) svg += `<rect x="${n1(x)}" y="${n1(y)}" width="${cell}" height="${cell}" fill-opacity="${(level * 0.8).toFixed(2)}"/>`;
-    }
-  }
-  svg = `<g class="heat">${svg}</g>`;
-  cache = { key, forest, svg };
-  return svg;
+/** The background for this chart size, started again when the size changes. */
+function heatOf(r: Result, data: RunData, frame: Frame): HeatMap {
+  if (r.heat?.key !== heatKey(frame)) r.heat = heatMap(frame, data.scaler.toModel);
+  return r.heat!;
 }
 
 /** Mean number of cuts for the easiest and the hardest points to isolate. */
@@ -109,7 +92,7 @@ function cutsChart(means: number[], flagged: boolean[], w: number): string {
             const y = y0 + 28 + j * row;
             const x = left + (means[i] / max) * (right - left);
             return `<text class="tick" x="${left - 8}" y="${y + 12}" text-anchor="end">${pointName(i)}</text>
-              <path d="M${left} ${y}H${n1(x - 4)}q4 0 4 4v8q0 4 -4 4H${left}Z" style="fill:${flagged[i] ? 'var(--error)' : NEUTRAL}" data-tip="${pointName(i)}: ${fmt(means[i], 2)} cuts on average${flagged[i] ? ', flagged as anomaly' : ''}"/>
+              <path d="M${left} ${y}H${n1(x - 4)}q4 0 4 4v8q0 4 -4 4H${left}Z" style="fill:${flagged[i] ? 'var(--error)' : NEUTRAL}" data-i="${i}" data-tip="${pointName(i)}: ${fmt(means[i], 2)} cuts on average${flagged[i] ? ', flagged as anomaly' : ''}"/>
               <text class="value" x="${n1(x + 6)}" y="${y + 12}">${means[i].toFixed(1)}</text>`;
           })
           .join('')}`;
@@ -138,7 +121,17 @@ export const forest: Model<Params, Result> = {
   run(data, { trees, seed }) {
     const result = runIsolationForest(data.model, { trees, seed });
     const cuts = listCuts(result.trees[0]);
-    return { forest: result, cuts, cutStages: cutStages(cuts.length), treeStages: treeStages(trees) };
+    const stages = treeStages(trees);
+    const averages = stages.map((t) => {
+      const means = meanPathLengths(result, t);
+      return { means, scores: means.map((m) => anomalyScore(m, result.n)) };
+    });
+    return { forest: result, cuts, cutStages: cutStages(cuts.length), treeStages: stages, averages, heat: null };
+  },
+  prepare(r, data, frame) {
+    const heat = heatOf(r, data, frame);
+    if (heat.trees < r.forest.trees.length) addTree(heat, r.forest, r.treeStages);
+    return heat.trees < r.forest.trees.length;
   },
   stepCount: (r) => r.cutStages.length + r.treeStages.length,
   stepMs: () => 750,
@@ -147,7 +140,7 @@ export const forest: Model<Params, Result> = {
 
   view(r, data, params, step, { frame, sideWidth }) {
     const n = data.points.length;
-    const columns = ['Average cuts', 'Score', 'Anomaly'];
+    const columns = ['Average cuts', 'Anomaly score', 'Anomaly'];
 
     if (step < r.cutStages.length) {
       const count = r.cutStages[step];
@@ -162,8 +155,8 @@ export const forest: Model<Params, Result> = {
             ? 'Start of the first tree: no cut yet, all the points are together.'
             : `Tree 1, ${which} of ${r.cuts.length}: each cut takes a random axis and a random position inside one region. ${alone} of ${plural(n, 'point')} isolated so far.`,
         key: { label: 'Points isolated in tree 1', value: `${alone} / ${n}` },
-        below: r.cuts.slice(0, count).map((c, i) => cutLine(c, data, frame, i >= previous)).join(''),
-        above: '',
+        below: r.cuts.slice(0, count).map((c, i) => cutLine(c, data, frame, i >= previous)),
+        above: [],
         points: depths.map((d, i) => ({
           color: d === null ? NEUTRAL : 'var(--c1)',
           shape: d === null ? 0 : 3,
@@ -173,16 +166,19 @@ export const forest: Model<Params, Result> = {
           { color: NEUTRAL, shape: 0, label: 'Not isolated yet' },
           { color: 'var(--c1)', shape: 3, label: 'Isolated' },
         ],
-        side: [{ title: 'Average number of cuts to isolate a point', html: '<p class="placeholder">Drawn once the first tree is complete.</p>' }],
+        side: [{ title: 'Average number of cuts to isolate a point', parts: ['<p class="placeholder">Drawn once the first tree is complete.</p>'] }],
         columns,
         rows: depths.map((d) => [d === null ? '–' : String(d), '–', '–']),
+        mount({ chart }) {
+          const fresh = [...chart.querySelectorAll('.split.new')];
+          return (t) => fresh.forEach((el) => (t < 1 ? el.setAttribute('stroke-dasharray', `${t.toFixed(3)} 2`) : el.removeAttribute('stroke-dasharray')));
+        },
       };
     }
 
     const stage = step - r.cutStages.length;
     const trees = r.treeStages[stage];
-    const scores = scoresAfter(r.forest, trees);
-    const means = meanPathLengths(r.forest, trees);
+    const { scores, means } = r.averages[stage];
     const flagged = flagAnomalies(scores, params.contamination / 100);
     const flaggedCount = flagged.filter(Boolean).length;
     const final = stage === r.treeStages.length - 1;
@@ -190,7 +186,7 @@ export const forest: Model<Params, Result> = {
 
     let caption = `${plural(trees, 'tree')} averaged.`;
     if (stage > 0) {
-      const before = scoresAfter(r.forest, r.treeStages[stage - 1]);
+      const before = r.averages[stage - 1].scores;
       const change = Math.max(...scores.map((s, i) => Math.abs(s - before[i])));
       caption += ` No score moved by more than ${fmt(change)} since ${plural(r.treeStages[stage - 1], 'tree')}.`;
     } else caption += ' With a single tree, the scores depend a lot on luck.';
@@ -202,7 +198,7 @@ export const forest: Model<Params, Result> = {
     }
 
     // Follow the most suspicious, the median and the most ordinary point over the trees.
-    const ranked = scoresAfter(r.forest, params.trees).map((s, i) => ({ s, i })).sort((a, b) => b.s - a.s).map((e) => e.i);
+    const ranked = r.averages[r.averages.length - 1].scores.map((s, i) => ({ s, i })).sort((a, b) => b.s - a.s).map((e) => e.i);
     const followed = [
       { i: ranked[0], color: 'var(--error)', name: 'highest' },
       { i: ranked[Math.floor(n / 2)], color: 'var(--e2)', name: 'median' },
@@ -223,23 +219,31 @@ export const forest: Model<Params, Result> = {
     return {
       caption,
       key: { label: 'Highest anomaly score', value: fmt(highest) },
-      below: heat(r.forest, trees, data, frame),
-      above: '',
+      below: [],
+      above: [],
+      heat: true,
+      mount({ heat }) {
+        const map = heatOf(r, data, frame);
+        while (map.trees < trees) addTree(map, r.forest, r.treeStages);
+        return heatPainter(heat, map, stage > 0 ? r.treeStages[stage - 1] : 0, trees);
+      },
       points: scores.map((s, i) => ({
         color: 'var(--ink)', shape: 0, ring: flagged[i],
         tip: `${pointName(i)}: score ${fmt(s)}${flagged[i] ? ', anomaly' : ''}`,
       })),
       legend: [{ color: 'var(--ink)', shape: 0, label: 'Point' }],
-      legendHtml: `<span><svg width="20" height="20" aria-hidden="true"><circle class="ring" cx="10" cy="10" r="8"/></svg>Anomaly (${flaggedCount}, ${percent(flaggedCount / n)})</span>
-        <span>score ${HEAT_LOW} <i class="ramp"></i> ${HEAT_HIGH}</span>`,
+      legendHtml: [
+        `<span><svg width="20" height="20" aria-hidden="true"><circle class="ring" cx="10" cy="10" r="8"/></svg>Anomaly (${flaggedCount}, ${percent(flaggedCount / n)})</span>`,
+        `<span>score ${HEAT_LOW} <i class="ramp"></i> ${HEAT_HIGH}</span>`,
+      ],
       side: [
-        { title: 'Average number of cuts to isolate a point', html: cutsChart(means, flagged, sideWidth) },
+        { title: 'Average number of cuts to isolate a point', parts: [cutsChart(means, flagged, sideWidth(2))] },
         {
           title: 'Scores settle as trees are added',
-          html: lineChart(
-            { w: sideWidth, xMin: 1, xMax: Math.max(2, params.trees), yMin: 0, yMax: 1, xTitle: 'number of trees', yTitle: 'score', integerX: true, label: 'Scores by number of trees' },
+          parts: [lineChart(
+            { w: sideWidth(2), xMin: 1, xMax: Math.max(2, params.trees), yMin: 0, yMax: 1, xTitle: 'number of trees', yTitle: 'score', integerX: true, label: 'Scores by number of trees' },
             series,
-          ),
+          )],
         },
       ],
       columns,

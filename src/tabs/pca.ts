@@ -1,7 +1,8 @@
 import { coordinate, project, runPca, varianceShare, type PcaResult } from '../algos/pca';
 import { allIdentical, pointName, type Point } from '../points';
+import { setAttr } from '../ui/dom';
 import type { Model, RunData } from '../ui/model';
-import { fmt, n1, percent, tickLabel, ticks, type Frame } from '../ui/plot';
+import { fmt, mix, n1, percent, tickLabel, ticks, type Frame } from '../ui/plot';
 
 interface Params {
   components: number;
@@ -15,8 +16,8 @@ const PC2 = 'var(--col)';
 const TRY = 'var(--e1)';
 const degrees = (radians: number) => `${fmt((radians * 180) / Math.PI, 1)}°`;
 
-/** A line through the mean, long enough to cross the whole chart. */
-function line(pca: PcaResult, angle: number, data: RunData, frame: Frame, color: string, label: string, dashed = false): string {
+/** A line through the mean, long enough to cross the whole chart, and the place of its name. */
+function lineAt(pca: PcaResult, angle: number, data: RunData, frame: Frame): { d: string; tag: Point } {
   const corners = [
     { x: frame.x0, y: frame.y0 }, { x: frame.x0, y: frame.y1 },
     { x: frame.x1, y: frame.y0 }, { x: frame.x1, y: frame.y1 },
@@ -31,23 +32,35 @@ function line(pca: PcaResult, angle: number, data: RunData, frame: Frame, color:
   let tag = b;
   const inside = (p: Point) => p.x < frame.right - 72 && p.x > frame.left + 10 && p.y > frame.top + 20 && p.y < frame.bottom - 12;
   while (t > 0 && !inside(tag)) tag = at((t -= reach / 60));
-  return `<path class="pc-line${dashed ? ' dashed' : ''}" d="M${n1(a.x)} ${n1(a.y)}L${n1(b.x)} ${n1(b.y)}" style="stroke:${color}"/>
-    <text class="tag" x="${n1(tag.x + 8)}" y="${n1(tag.y - 6)}">${label}</text>`;
+  return { d: `M${n1(a.x)} ${n1(a.y)}L${n1(b.x)} ${n1(b.y)}`, tag };
+}
+
+const line = (id: string, color: string, label: string, dashed = false): string =>
+  `<g class="${id}"><path class="pc-line${dashed ? ' dashed' : ''}" style="stroke:${color}"/><text class="tag">${label}</text></g>`;
+
+function placeLine(root: Element, id: string, at: { d: string; tag: Point }): void {
+  root.querySelector(`.${id} path`)?.setAttribute('d', at.d);
+  const tag = root.querySelector(`.${id} text`);
+  tag?.setAttribute('x', n1(at.tag.x + 8));
+  tag?.setAttribute('y', n1(at.tag.y - 6));
 }
 
 interface Strip {
   label: string;
   color: string;
-  values: number[];
+  /** Coordinate of a point once the line has this angle. */
+  value(i: number, angle: number): number;
 }
 
-/** The data reduced to one dimension, one strip per line. */
-function strips(list: Strip[], reach: number, w: number): string {
+const stripX = (w: number, reach: number) => (v: number) => w / 2 + (v / (reach || 1)) * ((w - 24) / 2 - 10);
+
+/** The data reduced to one dimension, one strip per line. The dots are placed afterwards. */
+function strips(list: Strip[], n: number, reach: number, w: number): string {
   const row = 58;
   const h = list.length * row + 22;
   const left = 12;
   const right = w - 12;
-  const sx = (v: number) => (left + right) / 2 + (v / (reach || 1)) * ((right - left) / 2 - 10);
+  const sx = stripX(w, reach);
   const xt = ticks(-reach, reach, 6);
   return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" role="img" aria-label="Points reduced to one dimension">
     ${list
@@ -55,7 +68,7 @@ function strips(list: Strip[], reach: number, w: number): string {
         const y = k * row + 38;
         return `<text class="value" x="${left}" y="${y - 22}">${s.label}</text>
           <path class="axis" d="M${left} ${y}H${right}"/>
-          ${s.values.map((v, i) => `<circle class="mark strip" cx="${n1(sx(v))}" cy="${y}" r="6" style="fill:${s.color}" data-tip="${pointName(i)}: ${fmt(v)}"/>`).join('')}`;
+          <g>${Array.from({ length: n }, (_, i) => `<circle class="mark strip" cy="${y}" r="6" style="fill:${s.color}" data-i="${i}"/>`).join('')}</g>`;
       })
       .join('')}
     ${xt.map((v) => `<text class="tick" x="${n1(sx(v))}" y="${h - 6}" text-anchor="middle">${tickLabel(v)}</text>`).join('')}</svg>`;
@@ -92,7 +105,8 @@ export const pca: Model<Params, PcaResult> = {
   view(r, data, { components }, step, { frame, sideWidth, tryAngle }) {
     const final = step === PROJECTION_STEP;
     const both = components === 2;
-    const angle = final || step === TURNS ? r.angle : r.angle - ((TURNS - step) * 5 * Math.PI) / 180;
+    const angleAt = (k: number) => (k >= TURNS ? r.angle : r.angle - ((TURNS - k) * 5 * Math.PI) / 180);
+    const angle = angleAt(step);
     const share = step >= TURNS ? r.explained[0] : varianceShare(r, angle);
     const kept = final && both ? 1 : share;
     const reach = Math.max(...data.model.map((p) => Math.hypot(p.x - r.mean.x, p.y - r.mean.y)));
@@ -104,41 +118,38 @@ export const pca: Model<Params, PcaResult> = {
     else if (both) caption = `PC2 is perpendicular to PC1 and holds the remaining ${percent(r.explained[1])}. With both components, every point is rebuilt exactly.`;
     else caption = `Every point is projected on PC1. One number per point keeps ${percent(share)} of the variance; the dotted lines show what is lost.`;
 
+    const at = data.points.map(frame.px);
     const feet = data.model.map((p) => frame.px(data.scaler.toOriginal(project(p, r.mean, angle))));
     const showFeet = !both && final;
     const drops = showFeet
       ? data.points
-          .map((p, i) => {
-            const a = frame.px(p);
-            return `<path class="drop" d="M${n1(a.x)} ${n1(a.y)}L${n1(feet[i].x)} ${n1(feet[i].y)}"/>`;
-          })
-          .join('')
-      : '';
+          .map((_, i) => `<line class="drop" x1="${n1(at[i].x)}" y1="${n1(at[i].y)}" x2="${n1(feet[i].x)}" y2="${n1(feet[i].y)}"/>`)
+      : [];
     const projected = showFeet
       ? feet
-          .map((f, i) => {
-            const a = frame.px(data.points[i]);
-            return `<g data-from="${n1(a.x - f.x)},${n1(a.y - f.y)}"><circle class="mark" cx="${n1(f.x)}" cy="${n1(f.y)}" r="4.5" style="fill:${PC1}"/></g>`;
-          })
-          .join('')
-      : '';
+          .map((f) => `<circle class="mark foot" cx="${n1(f.x)}" cy="${n1(f.y)}" r="4.5" style="fill:${PC1}"/>`)
+      : [];
+    const width = sideWidth(1);
     const m = frame.px(data.scaler.toOriginal(r.mean));
     const center = `<path class="mean" d="M${n1(m.x - 7)} ${n1(m.y)}h14m-7 -7v14"/>`;
     const found = step >= TURNS;
 
     const shown: Strip[] = [
-      { label: found ? 'PC1 coordinate' : 'Position along the line', color: PC1, values: data.model.map((p) => coordinate(p, r.mean, angle)) },
+      { label: found ? 'PC1 coordinate' : 'Position along the line', color: PC1, value: (i, a) => coordinate(data.model[i], r.mean, a) },
     ];
-    if (final && both) shown.push({ label: 'PC2 coordinate', color: PC2, values: r.scores.map((s) => s[1]) });
-    if (tryAngle !== null) shown.push({ label: 'Position along your line', color: TRY, values: data.model.map((p) => coordinate(p, r.mean, tryAngle)) });
+    if (final && both) shown.push({ label: 'PC2 coordinate', color: PC2, value: (i) => r.scores[i][1] });
+    if (tryAngle !== null) shown.push({ label: 'Position along your line', color: TRY, value: (i) => coordinate(data.model[i], r.mean, tryAngle) });
 
     return {
       caption,
       key: { label: 'Variance kept', value: percent(kept) },
-      below: drops + (final && both ? line(r, r.angle + Math.PI / 2, data, frame, PC2, 'PC2') : '') +
-        (tryAngle !== null ? line(r, tryAngle, data, frame, TRY, 'your line', true) : '') +
-        line(r, angle, data, frame, PC1, found ? 'PC1' : ''),
-      above: projected + center,
+      below: [
+        ...drops,
+        ...(final && both ? [line('pc2', PC2, 'PC2')] : []),
+        ...(tryAngle !== null ? [line('try', TRY, 'your line', true)] : []),
+        line('pc1', PC1, found ? 'PC1' : ''),
+      ],
+      above: [...projected, center],
       points: data.points.map((_, i) => ({ color: 'var(--neutral)', shape: 0, tip: `${pointName(i)}${found ? `: PC1 ${fmt(r.scores[i][0])}` : ''}` })),
       legend: [
         { color: 'var(--neutral)', shape: 0, label: 'Original points' },
@@ -147,14 +158,44 @@ export const pca: Model<Params, PcaResult> = {
       side: [
         {
           title: 'Data in one dimension',
-          html:
-            strips(shown, reach, sideWidth) +
-            keptLost(final && both ? 'PC1 + PC2' : found ? 'PC1' : 'This line', kept, r.totalVariance) +
-            (tryAngle !== null ? keptLost('Your line', varianceShare(r, tryAngle), r.totalVariance) : ''),
+          parts: [
+            strips(shown, data.points.length, reach, width),
+            keptLost(final && both ? 'PC1 + PC2' : found ? 'PC1' : 'This line', kept, r.totalVariance),
+            ...(tryAngle !== null ? [keptLost('Your line', varianceShare(r, tryAngle), r.totalVariance)] : []),
+          ],
         },
       ],
-      columns: both ? ['PC1', 'PC2'] : ['PC1', 'Distance to PC1'],
+      columns: both ? ['PC1 coordinate', 'PC2 coordinate'] : ['PC1 coordinate', 'Distance to PC1'],
       rows: r.scores.map(([a, b]) => (found ? [fmt(a), fmt(both ? b : Math.abs(b))] : ['–', '–'])),
+      continuous: step <= TURNS,
+      mount({ chart, side }) {
+        const sx = stripX(width, reach);
+        const rows = [...side.querySelectorAll('svg > g')].map((g) => [...g.children]);
+        const dropLines = [...chart.querySelectorAll('.drop')];
+        const footMarks = [...chart.querySelectorAll('.foot')];
+        if (final && both) placeLine(chart, 'pc2', lineAt(r, r.angle + Math.PI / 2, data, frame));
+        if (tryAngle !== null) placeLine(chart, 'try', lineAt(r, tryAngle, data, frame));
+        const from = angleAt(Math.max(0, step - 1));
+        let placed = NaN;
+        return (t) => {
+          const now = mix(from, angle, t);
+          if (now !== placed) {
+            placed = now;
+            placeLine(chart, 'pc1', lineAt(r, now, data, frame));
+            rows.forEach((dots, k) => dots.forEach((dot, i) => dot.setAttribute('cx', n1(sx(shown[k].value(i, now))))));
+          }
+          if (t === 1) rows.forEach((dots, k) => dots.forEach((dot, i) => setAttr(dot, 'data-tip', `${pointName(i)}: ${fmt(shown[k].value(i, angle))}`)));
+          feet.forEach((f, i) => {
+            if (!showFeet || !footMarks[i] || !dropLines[i]) return;
+            const x = n1(mix(at[i].x, f.x, t));
+            const y = n1(mix(at[i].y, f.y, t));
+            footMarks[i].setAttribute('cx', x);
+            footMarks[i].setAttribute('cy', y);
+            dropLines[i].setAttribute('x2', x);
+            dropLines[i].setAttribute('y2', y);
+          });
+        };
+      },
     };
   },
 };
