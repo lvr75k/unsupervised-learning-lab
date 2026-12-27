@@ -24,8 +24,8 @@ export interface RunData {
 
 export interface ViewContext {
   frame: Frame;
-  /** Width available for the second charts. */
-  sideWidth: number;
+  /** Width of each second chart when `count` of them are shown. */
+  sideWidth(count: number): number;
   /** PCA only: angle of the line the user is trying, in radians. */
   tryAngle: number | null;
 }
@@ -37,19 +37,36 @@ export interface PointStyle {
   ring?: boolean;
 }
 
+/** Where a view is drawn. */
+export interface Stage {
+  chart: Element;
+  side: Element;
+  heat: HTMLCanvasElement;
+}
+
+/** Places everything that moves: t goes from 0 (previous step) to 1 (this step). */
+export type Draw = (t: number) => void;
+
 export interface View {
   caption: string;
   key: { label: string; value: string };
-  /** SVG drawn under and over the points of the main chart. */
-  below: string;
-  above: string;
+  /** SVG drawn under and over the points of the main chart, one element per string. */
+  below: string[];
+  above: string[];
+  /** The colored background canvas is used. */
+  heat?: boolean;
   points: PointStyle[];
   legend: { color: string; shape: number; label: string }[];
-  legendHtml?: string;
-  side: { title: string; html: string }[];
+  legendHtml?: string[];
+  /** Second charts, one element per string in `parts`. */
+  side: { title: string; parts: string[] }[];
   /** Columns after Point, x and y. */
   columns: string[];
   rows: string[][];
+  /** Finds the moving elements once they are on the page. Without it, nothing moves. */
+  mount?(stage: Stage): Draw;
+  /** The movement goes on from step to step, without a rest in between. */
+  continuous?: boolean;
 }
 
 export interface Model<P extends object, R> {
@@ -68,6 +85,8 @@ export interface Model<P extends object, R> {
   /** Duration of one step at normal speed, in milliseconds. */
   stepMs(result: R): number;
   view(result: R, data: RunData, params: P, step: number, ctx: ViewContext): View;
+  /** Does a small part of the work of later steps. Returns false when all is ready. */
+  prepare?(result: R, data: RunData, frame: Frame): boolean;
   /** Key figure for the history. */
   summary(result: R, data: RunData, params: P): string;
 }

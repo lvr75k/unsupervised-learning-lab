@@ -95,6 +95,8 @@ export function makeFrame(box: Box, w: number, h: number): Frame {
   };
 }
 
+export const mix = (from: number, to: number, t: number): number => from + (to - from) * t;
+
 export const n1 = (v: number): string => v.toFixed(1);
 
 /** Full-bleed grid, with the axes where they cross the visible area. */
